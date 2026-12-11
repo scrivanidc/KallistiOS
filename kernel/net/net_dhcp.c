@@ -466,10 +466,13 @@ static void net_dhcp_bind(dhcp_pkt_t *pkt, int len) {
         /* Set our renewal timer to half the lease time and the rebinding timer
            to .875 * lease time. */
         uint64_t now = timer_ms_gettime64();
-        int expiry = ntohl(tmp) * 1000;
+        /* net_dhcp_get_32bit() already returns host order (no ntohl), and the lease in ms
+           does not fit an int: a byte-swapped/overflowed value put the renewal time in the
+           past and sent a DHCPREQUEST every 50 ms (e.g. with a 1 hour lease). */
+        uint64_t expiry = (uint64_t)tmp * 1000;
 
         renew_time = now + (expiry >> 1);
-        rebind_time = now + (uint64_t)(expiry * 0.875);
+        rebind_time = now + (expiry * 7) / 8;
         lease_expires = now + expiry;
     }
     else if(tmp == 0xFFFFFFFF) {
