@@ -33,6 +33,18 @@ struct fatfs_struct {
 
     uint32_t flags;
     uint32_t mnt_flags;
+
+    /* FSinfo values last read from or written to the card: sync only writes
+       the FSinfo sector when they change. */
+    uint32_t fsinfo_free;
+    uint32_t fsinfo_last;
+
+    /* Read window: FAT_WINDOW_SIZE bytes of one cluster, for small reads at
+       random places (no need to read the whole cluster for them). */
+    uint8_t *win;
+    uint32_t win_cluster;
+    uint32_t win_off;
+    int win_valid;
 };
 
 /* The BPB/FSinfo blocks need to be written back to the block device... */

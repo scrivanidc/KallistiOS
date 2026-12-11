@@ -120,8 +120,86 @@ uint8_t *fat_cluster_clear(fat_fs_t *fs, uint32_t cl, int *err) {
     make_mru(fs, cache, i);
 
 out:
+    /* Dirty in both cases: a cached copy is being erased too. */
+    cache[fs->cache_size - 1]->flags |= FAT_CACHE_FLAG_DIRTY;
+
+    if(fs->win_cluster == cl)
+        fs->win_valid = 0;
+
     memset(rv, 0, fs->sb.bytes_per_sector * fs->sb.sectors_per_cluster);
     return rv;
+}
+
+/* Cached copy of a cluster, or NULL; does not read the card. */
+static uint8_t *fat_cluster_cached(fat_fs_t *fs, uint32_t cl) {
+    int i;
+    fat_cache_t **cache = fs->bcache;
+
+    for(i = fs->cache_size - 1; i >= 0; --i) {
+        if(cache[i]->block == cl && cache[i]->flags) {
+            make_mru(fs, cache, i);     /* (moves it to the end) */
+            return cache[fs->cache_size - 1]->data;
+        }
+    }
+
+    return NULL;
+}
+
+/* Copies len bytes at offset off of data cluster cl to dst without reading the
+   whole cluster from the card: from the cluster cache when the cluster is
+   there, otherwise through the read window (FAT_WINDOW_SIZE aligned bytes).
+   For small reads at random places; whole clusters are better read with
+   fat_cluster_read(). Without may_load, only what is already in memory is
+   used. Returns 0 when copied, 1 when the caller has to read the whole
+   cluster instead (nothing copied), or a negative error. */
+int fat_cluster_read_part(fat_fs_t *fs, uint32_t cl, uint32_t off, uint32_t len,
+                          uint8_t *dst, int may_load) {
+    uint8_t *data;
+    uint32_t w, n;
+
+    if((data = fat_cluster_cached(fs, cl))) {
+        memcpy(dst, data + off, len);
+        return 0;
+    }
+
+    if(!fs->win || fs->sb.num_clusters + 2 <= cl || cl < 2)
+        return 1;
+
+    /* All of it in the window already? */
+    w = off & ~(uint32_t)(FAT_WINDOW_SIZE - 1);
+    if(!may_load && !(fs->win_valid && fs->win_cluster == cl &&
+                      fs->win_off == w && off + len <= w + FAT_WINDOW_SIZE))
+        return 1;
+
+    while(len) {
+        w = off & ~(uint32_t)(FAT_WINDOW_SIZE - 1);
+
+        if(!fs->win_valid || fs->win_cluster != cl || fs->win_off != w) {
+            fs->win_valid = 0;
+
+            if(fs->dev->read_blocks(fs->dev, (cl - 2) * fs->sb.sectors_per_cluster +
+                                    fs->sb.first_data_block +
+                                    w / fs->sb.bytes_per_sector,
+                                    FAT_WINDOW_SIZE / fs->sb.bytes_per_sector,
+                                    fs->win))
+                return -EIO;
+
+            fs->win_cluster = cl;
+            fs->win_off = w;
+            fs->win_valid = 1;
+        }
+
+        n = w + FAT_WINDOW_SIZE - off;
+        if(n > len)
+            n = len;
+
+        memcpy(dst, fs->win + (off - w), n);
+        dst += n;
+        off += n;
+        len -= n;
+    }
+
+    return 0;
 }
 
 int fat_cluster_read_nc(fat_fs_t *fs, uint32_t cluster, uint8_t *rv) {
@@ -183,6 +261,10 @@ int fat_cluster_write_nc(fat_fs_t *fs, uint32_t cluster, const uint8_t *blk) {
 int fat_cluster_mark_dirty(fat_fs_t *fs, uint32_t cluster) {
     int i;
     fat_cache_t **cache = fs->bcache;
+
+    /* The read window may hold an older copy of this cluster. */
+    if(fs->win_cluster == cluster)
+        fs->win_valid = 0;
 
     /* Look through the cache from the most recently used to the least recently
        used entry. */
@@ -346,6 +428,20 @@ fat_fs_t *fat_fs_init_ex(kos_blockdev_t *bd, uint32_t flags, int cache_sz,
     }
 
     rv->fcache_size = fcache_sz;
+
+    rv->fsinfo_free = rv->sb.free_clusters;
+    rv->fsinfo_last = rv->sb.last_alloc_cluster;
+
+    /* No window (out of memory, or small clusters): every read loads whole
+       clusters, as before. */
+    rv->win_valid = 0;
+    rv->win_cluster = 0;
+    rv->win_off = 0;
+    rv->win = NULL;
+
+    if(cluster_size > FAT_WINDOW_SIZE && block_size <= FAT_WINDOW_SIZE)
+        rv->win = (uint8_t *)memalign(32, FAT_WINDOW_SIZE);
+
     return rv;
 
 out_fcache2:
@@ -426,6 +522,7 @@ void fat_fs_shutdown(fat_fs_t *fs) {
     }
 
     free(fs->bcache);
+    free(fs->win);
 
     for(i = 0; i < fs->fcache_size; ++i) {
         free(fs->fcache[i]->data);

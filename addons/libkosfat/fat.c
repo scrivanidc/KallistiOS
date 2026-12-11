@@ -506,6 +506,8 @@ retry_fat16:
 
 /* This function could be made better/more optimized... However, it takes the
    simplest/most clear approach to this for now. */
+uint32_t fat_chain_gen;
+
 int fat_erase_chain(fat_fs_t *fs, uint32_t cluster) {
     uint32_t next;
     int err = 0;
@@ -514,6 +516,8 @@ int fat_erase_chain(fat_fs_t *fs, uint32_t cluster) {
     if(!(fs->mnt_flags & FAT_MNT_FLAG_RW)) {
         return -EROFS;
     }
+
+    ++fat_chain_gen;
 
     while(!fat_is_eof(fs, cluster)) {
         next = fat_read_fat(fs, cluster, &err);

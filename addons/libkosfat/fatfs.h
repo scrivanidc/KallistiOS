@@ -91,6 +91,18 @@ int fat_cluster_write_nc(fat_fs_t *fs, uint32_t cluster, const uint8_t *blk);
 
 int fat_cluster_mark_dirty(fat_fs_t *fs, uint32_t cluster);
 
+/* Size of the read window, in bytes (a power of two, a multiple of the block
+   size): small reads at random places read this much instead of a whole
+   cluster. Clusters no larger than this are always read whole. */
+#define FAT_WINDOW_SIZE         4096
+
+int fat_cluster_read_part(fat_fs_t *fs, uint32_t cl, uint32_t off, uint32_t len,
+                          uint8_t *dst, int may_load);
+
+/* Incremented whenever a cluster chain is freed (fat_erase_chain): saved
+   positions inside chains are stale after that. */
+extern uint32_t fat_chain_gen;
+
 uint32_t fat_block_size(const fat_fs_t *fs);
 uint32_t fat_log_block_size(const fat_fs_t *fs);
 uint32_t fat_cluster_size(const fat_fs_t *fs);

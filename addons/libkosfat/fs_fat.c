@@ -62,7 +62,78 @@ static struct {
     uint32_t ptr;
     dirent_t dent;
     fs_fat_fs_t *fs;
+    /* Where the last read or write ended: a read starting there is sequential
+       (whole clusters), any other is random (small reads use the window). */
+    uint32_t last_end;
+    /* Seek shortcuts: ckpt[i] is the cluster at order i << FAT_CKPT_SHIFT,
+       for i < ckpt_n; valid while ckpt_gen == fat_chain_gen. */
+    uint32_t *ckpt;
+    uint32_t ckpt_n;
+    uint32_t ckpt_max;
+    uint32_t ckpt_gen;
 } fh[MAX_FAT_FILES];
+
+#define FAT_CKPT_SHIFT  5   /* a seek shortcut every 32 clusters */
+
+/* Remembers cluster cl at order clo of file fd when it is the next shortcut. */
+static void ckpt_note(int fd, uint32_t cl, uint32_t clo) {
+    uint32_t i, *p, n;
+
+    if(clo & ((1 << FAT_CKPT_SHIFT) - 1))
+        return;
+
+    if(fh[fd].ckpt_gen != fat_chain_gen) {
+        fh[fd].ckpt_n = 0;
+        fh[fd].ckpt_gen = fat_chain_gen;
+    }
+
+    i = clo >> FAT_CKPT_SHIFT;
+
+    if(i != fh[fd].ckpt_n || cl < 2)
+        return;
+
+    if(i >= fh[fd].ckpt_max) {
+        n = fh[fd].ckpt_max ? fh[fd].ckpt_max * 2 : 16;
+
+        if(!(p = (uint32_t *)realloc(fh[fd].ckpt, n * sizeof(uint32_t))))
+            return;
+
+        fh[fd].ckpt = p;
+        fh[fd].ckpt_max = n;
+    }
+
+    fh[fd].ckpt[i] = cl;
+    fh[fd].ckpt_n = i + 1;
+}
+
+/* Other open handles of the same file take its new size and first cluster (they
+   keep a copy of the directory entry, and would write their old size back).
+   With moved, their place in the chain may be gone (file made shorter, or a first
+   cluster given): they walk the chain again from the start on their next access.
+   Called with fat_mutex held. */
+static void fh_share_size(int fd, int moved) {
+    int j;
+
+    for(j = 0; j < MAX_FAT_FILES; ++j) {
+        if(j == fd || !fh[j].opened || fh[j].fs != fh[fd].fs ||
+           (fh[j].mode & O_DIR) ||
+           fh[j].dentry_cluster != fh[fd].dentry_cluster ||
+           fh[j].dentry_offset != fh[fd].dentry_offset)
+            continue;
+
+        fh[j].dentry.size = fh[fd].dentry.size;
+        fh[j].dentry.cluster_low = fh[fd].dentry.cluster_low;
+        fh[j].dentry.cluster_high = fh[fd].dentry.cluster_high;
+
+        if(moved) {
+            fh[j].cluster = fh[j].dentry.cluster_low |
+                (fh[j].dentry.cluster_high << 16);
+            fh[j].cluster_order = 0;
+            fh[j].ckpt_n = 0;
+            fh[j].mode |= 0x80000000;
+        }
+    }
+}
 
 static uint16_t longname_buf[256];
 
@@ -163,19 +234,35 @@ static int fat_give_first_cluster(fat_fs_t *fs, int fd) {
     fh[fd].cluster = cl;
     fh[fd].cluster_order = 0;
     fh[fd].mode |= 0x80000000;
+    fh_share_size(fd, 1);
     return fat_update_dentry(fs, &fh[fd].dentry, fh[fd].dentry_cluster,
                              fh[fd].dentry_offset);
 }
 
 static int advance_cluster(fat_fs_t *fs, int fd, uint32_t order, int write) {
-    uint32_t clo, cl, cl2;
+    uint32_t clo, cl, cl2, i;
     int err;
 
     cl = fh[fd].cluster;
     clo = fh[fd].cluster_order;
 
-    /* Are we moving forward or backward? */
-    if(clo > order) {
+    /* Start from the nearest seek shortcut at or before the target when that
+       is closer than where we are (or we are past the target). */
+    if(fh[fd].ckpt_gen != fat_chain_gen)
+        fh[fd].ckpt_n = 0;
+
+    i = order >> FAT_CKPT_SHIFT;
+
+    if(i >= fh[fd].ckpt_n)
+        i = fh[fd].ckpt_n - 1;
+
+    if(fh[fd].ckpt_n && (clo > order || (i << FAT_CKPT_SHIFT) > clo)) {
+        clo = i << FAT_CKPT_SHIFT;
+        cl = fh[fd].ckpt[i];
+        fh[fd].cluster = cl;
+        fh[fd].cluster_order = clo;
+    }
+    else if(clo > order) {
         /* If moving backward, we have to start from the beginning of the file
            and advance forward. */
         clo = 0;
@@ -183,6 +270,8 @@ static int advance_cluster(fat_fs_t *fs, int fd, uint32_t order, int write) {
         fh[fd].cluster = cl;
         fh[fd].cluster_order = clo;
     }
+
+    ckpt_note(fd, cl, clo);
 
     /* At this point, we're definitely moving forward, if at all... */
     while(clo < order) {
@@ -226,6 +315,7 @@ static int advance_cluster(fat_fs_t *fs, int fd, uint32_t order, int write) {
 
         cl = cl2;
         ++clo;
+        ckpt_note(fd, cl, clo);
     }
 
     fh[fd].cluster = cl;
@@ -371,7 +461,14 @@ created:
     fh[fd].cluster = fh[fd].dentry.cluster_low |
         (fh[fd].dentry.cluster_high << 16);
     fh[fd].cluster_order = 0;
+    fh[fd].last_end = 0;
+    fh[fd].ckpt_n = 0;
+    fh[fd].ckpt_gen = fat_chain_gen;
     fh[fd].opened = 1;
+
+    /* Truncated: other handles of the file see it empty. */
+    if((mode & (O_WRONLY | O_RDWR)) && (mode & O_TRUNC))
+        fh_share_size(fd, 1);
 
     mutex_unlock(&fat_mutex);
     return (void *)(fd + 1);
@@ -387,6 +484,9 @@ static int fs_fat_close(void *h) {
         fh[fd].opened = 0;
         fh[fd].dentry_offset = fh[fd].dentry_cluster = 0;
         fh[fd].dentry_lcl = fh[fd].dentry_loff = 0;
+        free(fh[fd].ckpt);
+        fh[fd].ckpt = NULL;
+        fh[fd].ckpt_n = fh[fd].ckpt_max = 0;
     }
     else {
         rv = -1;
@@ -405,7 +505,8 @@ static ssize_t fs_fat_read(void *h, void *buf, size_t cnt) {
     uint8_t *bbuf = (uint8_t *)buf;
     ssize_t rv;
     uint64_t sz, cl;
-    int mode;
+    uint32_t n;
+    int mode, seq, part;
 
     mutex_lock(&fat_mutex);
 
@@ -436,7 +537,10 @@ static ssize_t fs_fat_read(void *h, void *buf, size_t cnt) {
     /* Did we hit the end of the file? */
     sz = fh[fd].dentry.size;
 
-    if(fat_is_eof(fs, fh[fd].cluster) || fh[fd].ptr >= sz) {
+    /* (After a read that ended exactly at the end of the last cluster, the
+       cluster is the end-of-chain mark; a seek since then moves away from it.) */
+    if((!(fh[fd].mode & 0x80000000) && fat_is_eof(fs, fh[fd].cluster)) ||
+       fh[fd].ptr >= sz) {
         mutex_unlock(&fat_mutex);
         return 0;
     }
@@ -447,7 +551,10 @@ static ssize_t fs_fat_read(void *h, void *buf, size_t cnt) {
 
     bs = fat_cluster_size(fs);
     rv = (ssize_t)cnt;
-    bo = fh[fd].ptr & (bs - 1);
+
+    /* A read that does not continue the previous one is random: its small
+       pieces are read through the window instead of whole clusters. */
+    seq = fh[fd].ptr == fh[fd].last_end;
 
     /* Have we had an intervening seek call? */
     if((fh[fd].mode & 0x80000000)) {
@@ -464,75 +571,51 @@ static ssize_t fs_fat_read(void *h, void *buf, size_t cnt) {
         }
     }
 
-    /* Handle the first block specially if we are offset within it. */
-    if(bo) {
-        if(!(block = fat_cluster_read(fs, fh[fd].cluster, &errno))) {
-            mutex_unlock(&fat_mutex);
-            return -1;
-        }
-
-        /* Is there still more to read? */
-        if(cnt > bs - bo) {
-            memcpy(bbuf, block + bo, bs - bo);
-            fh[fd].ptr += bs - bo;
-            cnt -= bs - bo;
-            bbuf += bs - bo;
-            cl = fat_read_fat(fs, fh[fd].cluster, &errno);
-
-            if(cl == FAT_INVALID_CLUSTER) {
-                mutex_unlock(&fat_mutex);
-                return -1;
-            }
-            else if(fat_is_eof(fs, cl)) {
-                mutex_unlock(&fat_mutex);
-                errno = EIO;
-                return -1;
-            }
-
-            fh[fd].cluster = cl;
-            ++fh[fd].cluster_order;
-        }
-        else {
-            memcpy(bbuf, block + bo, cnt);
-            fh[fd].ptr += cnt;
-
-            /* Did we hit the end of the cluster? */
-            if(cnt + bo == bs) {
-                cl = fat_read_fat(fs, fh[fd].cluster, &errno);
-
-                if(cl == FAT_INVALID_CLUSTER) {
-                    mutex_unlock(&fat_mutex);
-                    return -1;
-                }
-
-                fh[fd].cluster = cl;
-                ++fh[fd].cluster_order;
-            }
-
-            cnt = 0;
-        }
-    }
-
-    /* While we still have more to read, do it. */
+    /* One cluster (or the part of it we need) at a time. */
     while(cnt) {
-        if(!(block = fat_cluster_read(fs, fh[fd].cluster, &errno))) {
-            mutex_unlock(&fat_mutex);
-            return -1;
+        bo = fh[fd].ptr & (bs - 1);
+        n = bs - bo;
+
+        if(n > cnt)
+            n = cnt;
+
+        /* Small piece: from the cache or the window when it is there, or
+           (random reads only) by reading just the window around it. */
+        part = 1;
+
+        if(n <= FAT_WINDOW_SIZE) {
+            part = fat_cluster_read_part(fs, fh[fd].cluster, bo, n, bbuf, !seq);
+
+            if(part < 0) {
+                mutex_unlock(&fat_mutex);
+                errno = -part;
+                return -1;
+            }
         }
 
-        /* Is there still more to read? */
-        if(cnt > bs) {
-            memcpy(bbuf, block, bs);
-            fh[fd].ptr += bs;
-            cnt -= bs;
-            bbuf += bs;
+        if(part) {
+            if(!(block = fat_cluster_read(fs, fh[fd].cluster, &errno))) {
+                mutex_unlock(&fat_mutex);
+                return -1;
+            }
+
+            memcpy(bbuf, block + bo, n);
+        }
+
+        seq = 1;
+        fh[fd].ptr += n;
+        bbuf += n;
+        cnt -= n;
+
+        /* Did we hit the end of the cluster? */
+        if(bo + n == bs) {
             cl = fat_read_fat(fs, fh[fd].cluster, &errno);
 
             if(cl == FAT_INVALID_CLUSTER) {
                 mutex_unlock(&fat_mutex);
                 return -1;
             }
-            else if(fat_is_eof(fs, cl)) {
+            else if(cnt && fat_is_eof(fs, cl)) {
                 mutex_unlock(&fat_mutex);
                 errno = EIO;
                 return -1;
@@ -540,27 +623,13 @@ static ssize_t fs_fat_read(void *h, void *buf, size_t cnt) {
 
             fh[fd].cluster = cl;
             ++fh[fd].cluster_order;
-        }
-        else {
-            memcpy(bbuf, block, cnt);
-            fh[fd].ptr += cnt;
 
-            /* Did we hit the end of the cluster? */
-            if(cnt == bs) {
-                cl = fat_read_fat(fs, fh[fd].cluster, &errno);
-
-                if(cl == FAT_INVALID_CLUSTER) {
-                    mutex_unlock(&fat_mutex);
-                    return -1;
-                }
-
-                fh[fd].cluster = cl;
-                ++fh[fd].cluster_order;
-            }
-
-            cnt = 0;
+            if(!fat_is_eof(fs, cl))
+                ckpt_note(fd, cl, fh[fd].cluster_order);
         }
     }
+
+    fh[fd].last_end = fh[fd].ptr;
 
     /* We're done, clean up and return. */
     mutex_unlock(&fat_mutex);
@@ -703,8 +772,9 @@ static ssize_t fs_fat_write(void *h, const void *buf, size_t cnt) {
 
     /* If the file pointer is past the end of the file as recorded in its
        directory entry, update the directory entry with the new size. */
-    if(fh[fd].ptr > fh[fd].dentry.size || mode == O_WRONLY) {
+    if(fh[fd].ptr > fh[fd].dentry.size) {
         fh[fd].dentry.size = fh[fd].ptr;
+        fh_share_size(fd, 0);
 
         if((err = fat_update_dentry(fs, &fh[fd].dentry,
                                     fh[fd].dentry_cluster,
@@ -716,6 +786,7 @@ static ssize_t fs_fat_write(void *h, const void *buf, size_t cnt) {
 
     /* Update the file's modification timestamp. */
     fat_update_mtime(&fh[fd].dentry);
+    fh[fd].last_end = fh[fd].ptr;
 
     /* We're done, clean up and return. */
     mutex_unlock(&fat_mutex);
@@ -1098,6 +1169,7 @@ static int fat_set_size(int fd, uint32_t len) {
     fh[fd].cluster = fh[fd].dentry.cluster_low | (fh[fd].dentry.cluster_high << 16);
     fh[fd].cluster_order = 0;
     fh[fd].mode |= 0x80000000;
+    fh_share_size(fd, 1);
 
     return fat_update_dentry(fs, &fh[fd].dentry, fh[fd].dentry_cluster,
                              fh[fd].dentry_offset);

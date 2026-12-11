@@ -76,6 +76,12 @@ int fat_write_fsinfo(fat_fs_t *fs) {
     if(fs->sb.fs_type != FAT_FS_FAT32)
         return 0;
 
+    /* Nothing changed since the last read or write: leave the card alone
+       (fs_fat_sync is called every second by some programs). */
+    if(fs->sb.free_clusters == fs->fsinfo_free &&
+       fs->sb.last_alloc_cluster == fs->fsinfo_last)
+        return 0;
+
     /* Read the old value in... */
     if((err = fat_read_fsinfo(&fsinfo, fs->sb.fsinfo_sector, fs->dev)))
         return err;
@@ -93,6 +99,11 @@ int fat_write_fsinfo(fat_fs_t *fs) {
     /* Write the backup copy if one exists. */
     if(fs->sb.backup_bpb)
         err = fat_write_raw_fsinfo(fs, &fsinfo, fs->sb.backup_bpb + 1);
+
+    if(!err) {
+        fs->fsinfo_free = fsinfo.free_clusters;
+        fs->fsinfo_last = fsinfo.last_alloc_cluster;
+    }
 
     return err;
 }
