@@ -768,6 +768,9 @@ sci_result_t sci_spi_rw_byte(uint8_t b, uint8_t *data) {
     SCTDR1 = byte;
     SCSSR1 &= ~TDRE;
 
+    /* Bounded like the other waits: an SCI that never completes (nothing emulated,
+       broken hardware) must not hang the caller, e.g. an SD card probe. */
+    timeout_cnt = 0;
     do {
         status = SCSSR1;
 
@@ -776,6 +779,11 @@ sci_result_t sci_spi_rw_byte(uint8_t b, uint8_t *data) {
             sci_set_transfer_mode(0);
             dbglog(DBG_ERROR, "SCI: Overrun error\n");
             return SCI_ERR_OVERRUN;
+        }
+        if(++timeout_cnt > SCI_MAX_WAIT_CYCLES) {
+            sci_set_transfer_mode(0);
+            dbglog(DBG_ERROR, "SCI: Timeout waiting for RDRF in SPI rw byte\n");
+            return SCI_ERR_TIMEOUT;
         }
     } while(!(status & RDRF));
 
@@ -824,7 +832,8 @@ sci_result_t sci_spi_rw_data(const uint8_t *tx_data, uint8_t *rx_data, size_t le
         /* Send a byte and clock in the received byte */
         SCSSR1 &= ~TDRE;
 
-        /* Wait for receive register to be full */
+        /* Wait for receive register to be full (bounded) */
+        timeout_cnt = 0;
         do {
             status = SCSSR1;
 
@@ -833,6 +842,11 @@ sci_result_t sci_spi_rw_data(const uint8_t *tx_data, uint8_t *rx_data, size_t le
                 sci_set_transfer_mode(0);
                 dbglog(DBG_ERROR, "SCI: Overrun error\n");
                 return SCI_ERR_OVERRUN;
+            }
+            if(++timeout_cnt > SCI_MAX_WAIT_CYCLES) {
+                sci_set_transfer_mode(0);
+                dbglog(DBG_ERROR, "SCI: Timeout waiting for RDRF in SPI rw\n");
+                return SCI_ERR_TIMEOUT;
             }
         } while(!(status & RDRF));
 
