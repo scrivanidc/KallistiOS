@@ -131,5 +131,13 @@ int fs_fat_unmount(const char *mp);
 */
 int fs_fat_sync(const char *mp);
 
+/** \brief  fcntl() command: set the size of an open file (ftruncate).
+
+    fcntl(fd, FS_FAT_F_SETSIZE, (long)length) frees the clusters past the new
+    end, or grows the file with zeroed clusters. The file must be open for
+    writing.
+*/
+#define FS_FAT_F_SETSIZE            0x46415401
+
 __END_DECLS
 #endif /* !__FAT_FS_FAT_H */

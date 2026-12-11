@@ -33,7 +33,9 @@ char *strtok_r(char *, const char *, char **);
 char *strdup(const char *);
 #endif
 
-#define MAX_FAT_FILES 16
+/* DOS programs keep many files open (GEOS/Breadbox ~25 at once); 16 made opens fail with
+   ENFILE. 64 covers the FILES=30 of a typical CONFIG.SYS plus the host's own files. */
+#define MAX_FAT_FILES 64
 
 typedef struct fs_fat_fs {
     LIST_ENTRY(fs_fat_fs) entry;
@@ -131,10 +133,38 @@ static int fat_create_entry(fat_fs_t *fs, const char *fn, uint8_t attr,
         return err;
     }
 
-    /* Clean up, because we're done. */
-    *pcl = p_ent.cluster_low | (p_ent.cluster_high << 16);
+    /* Clean up, because we're done. A parent that is the root directory is cluster 0 in
+       ".." (the root's dentry here is made up: the root cluster on FAT32, a sector number
+       with bit 31 set on FAT12/16). */
+    *pcl = *parent_fn ? (uint32_t)(p_ent.cluster_low | (p_ent.cluster_high << 16)) : 0;
     free(parent_fn);
     return 0;
+}
+
+/* A file created elsewhere with size 0 has no cluster (cluster 0 in its dentry). Give it
+   one before the first write or size change. Called with fat_mutex held. */
+static int fat_give_first_cluster(fat_fs_t *fs, int fd) {
+    uint32_t cl;
+    int err;
+
+    if(fh[fd].dentry.cluster_low | fh[fd].dentry.cluster_high)
+        return 0;
+
+    if((cl = fat_allocate_cluster(fs, &err)) == FAT_INVALID_CLUSTER)
+        return -err;
+
+    if(!fat_cluster_clear(fs, cl, &err)) {
+        fat_write_fat(fs, cl, 0);
+        return -err;
+    }
+
+    fh[fd].dentry.cluster_low = (uint16_t)cl;
+    fh[fd].dentry.cluster_high = (uint16_t)(cl >> 16);
+    fh[fd].cluster = cl;
+    fh[fd].cluster_order = 0;
+    fh[fd].mode |= 0x80000000;
+    return fat_update_dentry(fs, &fh[fd].dentry, fh[fd].dentry_cluster,
+                             fh[fd].dentry_offset);
 }
 
 static int advance_cluster(fat_fs_t *fs, int fd, uint32_t order, int write) {
@@ -571,6 +601,19 @@ static ssize_t fs_fat_write(void *h, const void *buf, size_t cnt) {
     fs = fh[fd].fs->fs;
     bs = fat_cluster_size(fs);
     rv = (ssize_t)cnt;
+
+    /* O_APPEND: every write goes to the end of the file. */
+    if((fh[fd].mode & O_APPEND) && fh[fd].ptr != fh[fd].dentry.size) {
+        fh[fd].ptr = fh[fd].dentry.size;
+        fh[fd].mode |= 0x80000000;
+    }
+
+    if((err = fat_give_first_cluster(fs, fd)) < 0) {
+        mutex_unlock(&fat_mutex);
+        errno = -err;
+        return -1;
+    }
+
     bo = fh[fd].ptr & (bs - 1);
 
     /* Have we had an intervening seek call (or a write that ended exactly on
@@ -980,11 +1023,89 @@ static const dirent_t *fs_fat_readdir(void *h) {
     return &fh[fd].dent;
 }
 
+/* Set the size of an open file (ftruncate): frees the clusters past the new end, or
+   allocates zeroed clusters up to it. Called with fat_mutex held. */
+static int fat_set_size(int fd, uint32_t len) {
+    fat_fs_t *fs = fh[fd].fs->fs;
+    uint32_t bs = fat_cluster_size(fs), keep, cl, cl2, i;
+    int err, mode = fh[fd].mode & O_MODE_MASK;
+
+    if(mode != O_WRONLY && mode != O_RDWR)
+        return -EBADF;
+
+    if(len == fh[fd].dentry.size)
+        return 0;
+
+    if((err = fat_give_first_cluster(fs, fd)) < 0)
+        return err;
+
+    if(len > fh[fd].dentry.size) {
+        /* Grow: make sure the chain reaches the cluster that holds the new last byte
+           (new clusters come zeroed), and zero the old tail of the old last cluster. */
+        uint32_t old = fh[fd].dentry.size;
+
+        if(old & (bs - 1)) {
+            uint8_t *blk;
+
+            if((err = advance_cluster(fs, fd, old / bs, 1)) < 0)
+                return err;
+
+            if(!(blk = fat_cluster_read(fs, fh[fd].cluster, &err)))
+                return -err;
+
+            memset(blk + (old & (bs - 1)), 0, bs - (old & (bs - 1)));
+            fat_cluster_mark_dirty(fs, fh[fd].cluster);
+        }
+
+        if((err = advance_cluster(fs, fd, (len - 1) / bs, 1)) < 0)
+            return err;
+    }
+    else {
+        /* Shrink: keep the clusters that hold bytes 0..len-1 (at least the first one) and
+           free the rest of the chain. */
+        keep = len ? (len + bs - 1) / bs : 1;
+        cl = fh[fd].dentry.cluster_low | (fh[fd].dentry.cluster_high << 16);
+
+        for(i = 1; i < keep; ++i) {
+            cl = fat_read_fat(fs, cl, &err);
+
+            if(cl == FAT_INVALID_CLUSTER)
+                return -err;
+
+            if(fat_is_eof(fs, cl))
+                return -EIO;
+        }
+
+        cl2 = fat_read_fat(fs, cl, &err);
+
+        if(cl2 == FAT_INVALID_CLUSTER)
+            return -err;
+
+        if(!fat_is_eof(fs, cl2)) {
+            if((err = fat_erase_chain(fs, cl2)) < 0)
+                return err;
+
+            if((err = fat_write_fat(fs, cl, 0x0FFFFFFF)) < 0)
+                return err;
+        }
+    }
+
+    fh[fd].dentry.size = len;
+    fat_update_mtime(&fh[fd].dentry);
+
+    /* The cached position in the chain may point at a freed cluster: walk again from the
+       start on the next access. */
+    fh[fd].cluster = fh[fd].dentry.cluster_low | (fh[fd].dentry.cluster_high << 16);
+    fh[fd].cluster_order = 0;
+    fh[fd].mode |= 0x80000000;
+
+    return fat_update_dentry(fs, &fh[fd].dentry, fh[fd].dentry_cluster,
+                             fh[fd].dentry_offset);
+}
+
 static int fs_fat_fcntl(void *h, int cmd, va_list ap) {
     file_t fd = ((file_t)h) - 1;
     int rv = -1;
-
-    (void)ap;
 
     mutex_lock(&fat_mutex);
 
@@ -1004,6 +1125,22 @@ static int fs_fat_fcntl(void *h, int cmd, va_list ap) {
         case F_SETFD:
             rv = 0;
             break;
+
+        case FS_FAT_F_SETSIZE: {
+            long len = va_arg(ap, long);
+            int err;
+
+            if(len < 0 || (fh[fd].mode & O_DIR)) {
+                errno = EINVAL;
+                break;
+            }
+
+            if((err = fat_set_size(fd, (uint32_t)len)) < 0)
+                errno = -err;
+            else
+                rv = 0;
+            break;
+        }
 
         default:
             errno = EINVAL;
@@ -1070,6 +1207,144 @@ static int fs_fat_unlink(vfs_handler_t *vfs, const char *fn) {
 
     mutex_unlock(&fat_mutex);
     return irv;
+}
+
+/* Rename/move a file or a directory: a new dentry (with a long name if needed) that points
+   at the same clusters, then the old dentry is erased. A moved directory gets its ".."
+   fixed. Fails with EEXIST if the target exists (DOS semantics). */
+static int fs_fat_rename(vfs_handler_t *vfs, const char *fn1, const char *fn2) {
+    fs_fat_fs_t *mnt = (fs_fat_fs_t *)vfs->privdata;
+    fat_fs_t *fs = mnt->fs;
+    fat_dentry_t ent, tmp, p_ent, n_ent;
+    uint32_t cl, off, lcl, loff, tcl, toff, tlcl, tloff, ncl, noff, nlcl, nloff;
+    uint32_t pcl, dcl;
+    char *parent_fn, *name;
+    size_t l1 = strlen(fn1);
+    int err, i;
+
+    mutex_lock(&fat_mutex);
+
+    if(!(mnt->mount_flags & FS_FAT_MOUNT_READWRITE)) {
+        mutex_unlock(&fat_mutex);
+        errno = EROFS;
+        return -1;
+    }
+
+    if((err = fat_find_dentry(fs, fn1, &ent, &cl, &off, &lcl, &loff)) < 0) {
+        mutex_unlock(&fat_mutex);
+        errno = -err;
+        return -1;
+    }
+
+    /* The root and the volume label cannot be moved; a directory cannot go inside itself. */
+    if(!cl || (ent.attr & FAT_ATTR_VOLUME_ID) ||
+       ((ent.attr & FAT_ATTR_DIRECTORY) && !strncmp(fn1, fn2, l1) &&
+        fn2[l1] == '/')) {
+        mutex_unlock(&fat_mutex);
+        errno = EINVAL;
+        return -1;
+    }
+
+    if((err = fat_find_dentry(fs, fn2, &tmp, &tcl, &toff, &tlcl, &tloff)) != -ENOENT) {
+        mutex_unlock(&fat_mutex);
+
+        if(!err) {
+            /* Same object (the names differ in case only): nothing to change on a FAT
+               short name. */
+            if(tcl == cl && toff == off)
+                return 0;
+            err = -EEXIST;
+        }
+
+        errno = -err;
+        return -1;
+    }
+
+    /* Find the new parent. */
+    if(!(parent_fn = strdup(fn2))) {
+        mutex_unlock(&fat_mutex);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    if(!(name = strrchr(parent_fn, '/'))) {
+        free(parent_fn);
+        mutex_unlock(&fat_mutex);
+        errno = EINVAL;
+        return -1;
+    }
+
+    *name++ = 0;
+
+    if((err = fat_find_dentry(fs, parent_fn, &p_ent, &ncl, &noff, &nlcl, &nloff)) < 0 ||
+       !(p_ent.attr & FAT_ATTR_DIRECTORY)) {
+        free(parent_fn);
+        mutex_unlock(&fat_mutex);
+        errno = err < 0 ? -err : ENOTDIR;
+        return -1;
+    }
+
+    pcl = *parent_fn ? (uint32_t)(p_ent.cluster_low | (p_ent.cluster_high << 16)) : 0;
+    dcl = ent.cluster_low | (ent.cluster_high << 16);
+
+    /* New dentry pointing at the same data, then copy everything but the short name. */
+    if((err = fat_add_dentry(fs, name, &p_ent, ent.attr, dcl, &ncl, &noff, &nlcl,
+                             &nloff)) < 0) {
+        free(parent_fn);
+        mutex_unlock(&fat_mutex);
+        errno = -err;
+        return -1;
+    }
+
+    free(parent_fn);
+
+    if((err = fat_get_dentry(fs, ncl, noff, &n_ent)) < 0) {
+        mutex_unlock(&fat_mutex);
+        errno = -err;
+        return -1;
+    }
+
+    memcpy(&tmp, &ent, sizeof(fat_dentry_t));
+    memcpy(tmp.name, n_ent.name, sizeof(tmp.name));
+
+    if((err = fat_update_dentry(fs, &tmp, ncl, noff)) < 0 ||
+       (err = fat_erase_dentry(fs, cl, off, lcl, loff)) < 0) {
+        mutex_unlock(&fat_mutex);
+        errno = -err;
+        return -1;
+    }
+
+    /* A directory that changed parent: its ".." (second entry of its first cluster). */
+    if((ent.attr & FAT_ATTR_DIRECTORY) && dcl) {
+        fat_dentry_t dd;
+
+        if((err = fat_get_dentry(fs, dcl, sizeof(fat_dentry_t), &dd)) == 0 &&
+           dd.name[0] == '.' && dd.name[1] == '.') {
+            dd.cluster_low = (uint16_t)pcl;
+            dd.cluster_high = (uint16_t)(pcl >> 16);
+            err = fat_update_dentry(fs, &dd, dcl, sizeof(fat_dentry_t));
+        }
+
+        if(err < 0) {
+            mutex_unlock(&fat_mutex);
+            errno = -err;
+            return -1;
+        }
+    }
+
+    /* Open handles of the moved file keep updating its dentry at the new place. */
+    for(i = 0; i < MAX_FAT_FILES; ++i) {
+        if(fh[i].opened && fh[i].fs == mnt && fh[i].dentry_cluster == cl &&
+           fh[i].dentry_offset == off) {
+            fh[i].dentry_cluster = ncl;
+            fh[i].dentry_offset = noff;
+            fh[i].dentry_lcl = nlcl;
+            fh[i].dentry_loff = nloff;
+        }
+    }
+
+    mutex_unlock(&fat_mutex);
+    return 0;
 }
 
 static int fs_fat_stat(vfs_handler_t *vfs, const char *path, struct stat *st,
@@ -1174,9 +1449,20 @@ static int fs_fat_mkdir(vfs_handler_t *vfs, const char *fn) {
         return -1;
     }
 
-    /* Add entries for "." and ".." */
-    fat_add_raw_dentry((fat_dentry_t *)buf, ".          ", FAT_ATTR_DIRECTORY,
-                       cl);
+    /* Add entries for "." and ".." ("." is the new directory's own cluster; cl is the
+       cluster of the parent that holds its dentry) */
+    {
+        fat_dentry_t self;
+
+        if((err = fat_get_dentry(fs->fs, cl, off, &self)) < 0) {
+            mutex_unlock(&fat_mutex);
+            errno = -err;
+            return -1;
+        }
+
+        fat_add_raw_dentry((fat_dentry_t *)buf, ".          ", FAT_ATTR_DIRECTORY,
+                           self.cluster_low | (self.cluster_high << 16));
+    }
     fat_add_raw_dentry((fat_dentry_t *)(buf + sizeof(fat_dentry_t)),
                        "..         ", FAT_ATTR_DIRECTORY, cl2);
 
@@ -1367,7 +1653,7 @@ static vfs_handler_t vh = {
     NULL,                       /* total */
     fs_fat_readdir,             /* readdir */
     NULL,                       /* ioctl */
-    NULL,                       /* rename */
+    fs_fat_rename,              /* rename */
     fs_fat_unlink,              /* unlink */
     NULL,                       /* mmap */
     NULL,                       /* complete */

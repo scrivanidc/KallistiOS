@@ -311,7 +311,7 @@ static int fat_search_long(fat_fs_t *fs, const char *fn, uint32_t cluster,
             if(!memcmp(longname_buf, longname_buf2, fnlen * sizeof(uint16_t))) {
                 /* The next entry should be the dentry we want (that is to say,
                    the short name entry for this long name). */
-                if(i < max) {
+                if(i + 1 < max) {
                     if(cluster != cluster2) {
                         if(!(cl = fat_cluster_read(fs, cluster, &err))) {
                             dbglog(DBG_ERROR, "Error reading directory at "
@@ -379,12 +379,23 @@ static int fat_search_long(fat_fs_t *fs, const char *fn, uint32_t cluster,
                 }
             }
             else {
+                /* Skip the short entry that follows. If the long name ended in
+                   the next cluster, keep scanning that cluster (from the entry
+                   after the long name). */
                 skip = 1;
 
-                if(cluster2 != cluster)
-                    break;
+                if(cluster2 != cluster) {
+                    if(!(cl = fat_cluster_read(fs, cluster, &err))) {
+                        dbglog(DBG_ERROR, "Error reading directory at cluster %"
+                               PRIu32 ": %s\n", cluster, strerror(err));
+                        return -EIO;
+                    }
+                }
             }
         }
+
+        /* Next cluster (or root directory sector): start at its first entry. */
+        i = 0;
 
         if(!(cluster & 0x80000000)) {
             cluster = fat_read_fat(fs, cluster, &err);
@@ -895,6 +906,10 @@ static int fat_get_free_dentry(fat_fs_t *fs, uint32_t cluster, uint32_t *rcl,
                         soff = i << 5;
                     }
 
+                    /* The new cluster goes after this one ("old" still holds the
+                       previous cluster here: linking it there cut this cluster and
+                       the entries in it out of the directory). */
+                    old = cluster;
                     goto alloc_another;
                 }
             }
