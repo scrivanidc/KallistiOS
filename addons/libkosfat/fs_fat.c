@@ -818,10 +818,51 @@ static void copy_longname(fat_dentry_t *dent) {
     /* We've got our expected long name block... Deal with it. */
     fnlen = ((lent->order - 1) & 0x3F) * 13;
 
+    /* Never write past the buffer (13 UCS-2 chars per entry). */
+    if(fnlen + 13 > 256)
+        return;
+
     /* Build out the filename component we have. */
     memcpy(&longname_buf[fnlen], lent->name1, 10);
     memcpy(&longname_buf[fnlen + 5], lent->name2, 12);
     memcpy(&longname_buf[fnlen + 11], lent->name3, 4);
+}
+
+/* Checksum of an 8.3 name, stored in each of its long name entries. */
+static uint8_t fat_lfn_checksum(const uint8_t name[11]) {
+    uint8_t sum = 0;
+    int i;
+
+    for(i = 0; i < 11; ++i)
+        sum = (uint8_t)((((sum & 1) << 7) | (sum >> 1)) + name[i]);
+
+    return sum;
+}
+
+/* readdir: move fh[fd] to the next cluster of the directory (or the next sector
+   of a FAT12/FAT16 root directory). At the end, fh[fd].cluster becomes an EOF mark. */
+static int fat_readdir_next_cluster(fat_fs_t *fs, file_t fd, int *err) {
+    uint32_t cl;
+
+    if(fat_fs_type(fs) == FAT_FS_FAT32 || fh[fd].dentry_cluster) {
+        cl = fat_read_fat(fs, fh[fd].cluster, err);
+
+        if(cl == FAT_INVALID_CLUSTER)
+            return -1;
+
+        fh[fd].cluster = cl;            /* may be an EOF mark: checked on next use */
+        ++fh[fd].cluster_order;
+    }
+    else {
+        if((fh[fd].ptr >> 5) >= fat_rootdir_length(fs))
+            fh[fd].cluster = 0x0FFFFFFF;
+        else {
+            ++fh[fd].cluster;
+            ++fh[fd].cluster_order;
+        }
+    }
+
+    return 0;
 }
 
 static const dirent_t *fs_fat_readdir(void *h) {
@@ -830,7 +871,8 @@ static const dirent_t *fs_fat_readdir(void *h) {
     uint32_t bs, cl;
     uint8_t *block;
     int err, has_longname = 0;
-    fat_dentry_t *dent;
+    uint8_t lfn_sum = 0;
+    fat_dentry_t ent, *dent;
 
     mutex_lock(&fat_mutex);
 
@@ -855,76 +897,68 @@ static const dirent_t *fs_fat_readdir(void *h) {
     else
         bs = fat_block_size(fs);
 
-    /* Make sure we're not at the end of the directory. */
-    if(fat_is_eof(fs, fh[fd].cluster)) {
-        mutex_unlock(&fat_mutex);
-        return NULL;
-    }
-
-    /* Read the block we're looking at... */
-    if(!(block = fat_cluster_read(fs, fh[fd].cluster, &err))) {
-        errno = err;
-        mutex_unlock(&fat_mutex);
-        return NULL;
-    }
-
     memset(&fh[fd].dent, 0, sizeof(dirent_t));
     memset(longname_buf, 0, sizeof(uint16_t) * 256);
 
-    /* Grab the entry. */
-    do {
-        dent = (fat_dentry_t *)(block + (fh[fd].ptr & (bs - 1)));
+    /* Grab the entry. fh[fd].cluster always holds the cluster (or FAT12/16 root
+       sector) that contains offset fh[fd].ptr. */
+    for(;;) {
+        /* Make sure we're not at the end of the directory. */
+        if(fat_is_eof(fs, fh[fd].cluster)) {
+            mutex_unlock(&fat_mutex);
+            return NULL;
+        }
+
+        /* Read the block we're looking at... */
+        if(!(block = fat_cluster_read(fs, fh[fd].cluster, &err))) {
+            errno = err;
+            mutex_unlock(&fat_mutex);
+            return NULL;
+        }
+
+        memcpy(&ent, block + (fh[fd].ptr & (bs - 1)), sizeof(ent));
         fh[fd].ptr += 32;
 
-        /* If this is a long name entry, copy the name out... */
-        if(FAT_IS_LONG_NAME(dent)) {
-            has_longname = 1;
-            copy_longname(dent);
+        /* Crossed into the next cluster/sector? Follow the chain now. */
+        if((fh[fd].ptr & (bs - 1)) == 0 && ent.name[0] != FAT_ENTRY_EOD) {
+            if(fat_readdir_next_cluster(fs, fd, &err) < 0) {
+                errno = err;
+                mutex_unlock(&fat_mutex);
+                return NULL;
+            }
         }
 
         /* Did we hit the end? */
-        if(dent->name[0] == FAT_ENTRY_EOD) {
+        if(ent.name[0] == FAT_ENTRY_EOD) {
             /* This will work for all versions of FAT, because of how the
                fat_is_eof() function works. */
             fh[fd].cluster = 0x0FFFFFF8;
             mutex_unlock(&fat_mutex);
             return NULL;
         }
-        /* This entry is empty, so move onto the next one... */
-        else if(dent->name[0] == FAT_ENTRY_FREE || FAT_IS_LONG_NAME(dent)) {
-            /* Are we at the end of this block/cluster? */
-            if((fh[fd].ptr & (bs - 1)) == 0) {
-                if(fat_fs_type(fs) == FAT_FS_FAT32 || fh[fd].dentry_cluster) {
-                    cl = fat_read_fat(fs, fh[fd].cluster, &err);
 
-                    if(cl == FAT_INVALID_CLUSTER) {
-                        errno = err;
-                        mutex_unlock(&fat_mutex);
-                        return NULL;
-                    }
-                    else if(fat_is_eof(fs, cl)) {
-                        /* We've actually hit the end of the directory... */
-                        mutex_unlock(&fat_mutex);
-                        return NULL;
-                    }
-
-                    fh[fd].cluster = cl;
-                    ++fh[fd].cluster_order;
-                }
-                else {
-                    /* Are we at the end of the directory? */
-                    if((fh[fd].ptr >> 5) >= fat_rootdir_length(fs)) {
-                        fh[fd].cluster = 0x0FFFFFFF;
-                        mutex_unlock(&fat_mutex);
-                        return NULL;
-                    }
-
-                    ++fh[fd].cluster;
-                    ++fh[fd].cluster_order;
-                }
-            }
+        /* A deleted entry ends any long name gathered so far. */
+        if(ent.name[0] == FAT_ENTRY_FREE) {
+            has_longname = 0;
+            memset(longname_buf, 0, sizeof(uint16_t) * 256);
+            continue;
         }
-    } while(dent->name[0] == FAT_ENTRY_FREE || FAT_IS_LONG_NAME(dent));
+
+        /* A (live) long name entry: copy that part of the name out. */
+        if(FAT_IS_LONG_NAME(&ent)) {
+            has_longname = 1;
+            lfn_sum = ((fat_longname_t *)&ent)->checksum;
+            copy_longname(&ent);
+            continue;
+        }
+
+        break;
+    }
+    dent = &ent;
+
+    /* The long name only belongs to this entry if the checksums match. */
+    if(has_longname && fat_lfn_checksum((const uint8_t *)dent->name) != lfn_sum)
+        has_longname = 0;
 
     /* We now have a dentry to work with... Fill in the static dirent_t. */
     if(!has_longname)
