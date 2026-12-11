@@ -37,6 +37,12 @@ __BEGIN_DECLS
 */
 int w5500_adapter_init(const uint8_t *mac_addr, bool use_thread);
 
+/** \brief   Probe only the SCI interface (do not touch SCIF). Set before init. */
+extern bool w5500_adapter_sci_only;
+
+/** \brief   Probe only the SCIF interface (do not touch SCI). Set before init. */
+extern bool w5500_adapter_scif_only;
+
 /** \brief   Shutdown the W5500 adapter.
     \return                  0 on success
 */

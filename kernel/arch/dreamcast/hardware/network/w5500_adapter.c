@@ -78,6 +78,11 @@ typedef enum {
 } w5500_interface_t;
 
 static w5500_interface_t current_interface = W5500_IF_SCI;
+
+/* Probe only SCI (leaves SCIF alone, e.g. for an SD card adapter on the serial port). */
+bool w5500_adapter_sci_only = false;
+/* Probe only SCIF (leaves SCI alone, e.g. for an SD card adapter on SCI). */
+bool w5500_adapter_scif_only = false;
 static kthread_t *w5500_rx_thread = NULL;
 static bool w5500_rx_exit = false;
 static bool w5500_use_thread = false;
@@ -605,8 +610,8 @@ static int w5500_if_detect(netif_t *self) {
     if(self->flags & NETIF_DETECTED)
         return 0;
 
-    if(w5500_probe_interface(W5500_IF_SCIF) != 0 &&
-        w5500_probe_interface(W5500_IF_SCI) != 0) {
+    if((w5500_adapter_sci_only || w5500_probe_interface(W5500_IF_SCIF) != 0) &&
+        (w5500_adapter_scif_only || w5500_probe_interface(W5500_IF_SCI) != 0)) {
         return -1;
     }
 
