@@ -400,6 +400,10 @@ static int bba_hw_init(void) {
     return 0;
 }
 
+/* keep promiscuous mode (NETIF_PROMISC) across RX resets */
+extern netif_t bba_if;
+#define BRIDGE_AAP ((bba_if.flags & NETIF_PROMISC) ? RT_RXC_AAP : 0)
+
 static void rx_reset(void) {
     rtl.cur_rx = g2_read_16(NIC(RT_RXBUFHEAD));
     g2_write_16(NIC(RT_RXBUFTAIL), rtl.cur_rx - 16);
@@ -407,12 +411,12 @@ static void rx_reset(void) {
     rtl.cur_rx = 0;
     g2_write_8(NIC(RT_CHIPCMD), RT_CMD_TX_ENABLE);
 
-    g2_write_32(NIC(RT_RXCONFIG), RX_CONFIG_DEFAULT | RT_RXC_APM | RT_RXC_AB);
+    g2_write_32(NIC(RT_RXCONFIG), RX_CONFIG_DEFAULT | RT_RXC_APM | RT_RXC_AB | BRIDGE_AAP);
 
     while(!(g2_read_8(NIC(RT_CHIPCMD)) & RT_CMD_RX_ENABLE))
         g2_write_8(NIC(RT_CHIPCMD), RT_CMD_TX_ENABLE | RT_CMD_RX_ENABLE);
 
-    g2_write_32(NIC(RT_RXCONFIG), RX_CONFIG_DEFAULT | RT_RXC_APM | RT_RXC_AB);
+    g2_write_32(NIC(RT_RXCONFIG), RX_CONFIG_DEFAULT | RT_RXC_APM | RT_RXC_AB | BRIDGE_AAP);
     g2_write_16(NIC(RT_INTRSTATUS), 0xffff);
 }
 
@@ -996,10 +1000,24 @@ static int bba_if_rx_poll(netif_t *self) {
     return 0;
 }
 
-/* Don't need to hook anything here yet */
+/* NETIF_PROMISC turns on "accept all physical addresses" (RTL8139 AAP), used to bridge
+   another MAC (e.g. an emulated network card) through the adapter. */
 static int bba_if_set_flags(netif_t *self, uint32_t flags_and, uint32_t flags_or) {
+    uint32_t old_flags = bba_if.flags;
     (void)self;
     bba_if.flags = (bba_if.flags & flags_and) | flags_or;
+
+    if((bba_if.flags & NETIF_PROMISC) != (old_flags & NETIF_PROMISC)) {
+        uint32_t rc = g2_read_32(NIC(RT_RXCONFIG));
+
+        if(bba_if.flags & NETIF_PROMISC)
+            rc |= RT_RXC_AAP;
+        else
+            rc &= ~RT_RXC_AAP;
+
+        g2_write_32(NIC(RT_RXCONFIG), rc);
+    }
+
     return 0;
 }
 
