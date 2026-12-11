@@ -34,8 +34,15 @@ static void make_mru(fat_fs_t *fs, fat_cache_t **cache, int block) {
 }
 
 
+/* bn is an absolute block number: the first FAT starts after the reserved
+   sectors. (DOSBox DC fix: the old check compared bn against fat_size only.) */
+static int fat_block_in_range(const fat_fs_t *fs, uint32_t bn) {
+    return bn >= fs->sb.reserved_sectors &&
+        bn < fs->sb.reserved_sectors + fs->sb.fat_size;
+}
+
 static int fat_fatblock_read_nc(fat_fs_t *fs, uint32_t bn, uint8_t *rv) {
-    if(fs->sb.fat_size <= bn)
+    if(!fat_block_in_range(fs, bn))
         return -EINVAL;
 
     if(fs->dev->read_blocks(fs->dev, bn, 1, rv))
@@ -46,11 +53,16 @@ static int fat_fatblock_read_nc(fat_fs_t *fs, uint32_t bn, uint8_t *rv) {
 
 static int fat_fatblock_write_nc(fat_fs_t *fs, uint32_t bn,
                                  const uint8_t *blk) {
-    if(fs->sb.fat_size <= bn)
+    uint32_t i;
+
+    if(!fat_block_in_range(fs, bn))
         return -EINVAL;
 
-    if(fs->dev->write_blocks(fs->dev, bn, 1, blk))
-        return -EIO;
+    /* Keep every FAT copy in sync (DOSBox DC fix: only the first was written). */
+    for(i = 0; i < fs->sb.num_fats; ++i) {
+        if(fs->dev->write_blocks(fs->dev, bn + i * fs->sb.fat_size, 1, blk))
+            return -EIO;
+    }
 
     return 0;
 }
