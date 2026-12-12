@@ -87,6 +87,13 @@ uint8_t *fat_cluster_clear(fat_fs_t *fs, uint32_t cl, int *err) {
     uint8_t *rv;
     fat_cache_t **cache = fs->bcache;
 
+    /* Only data clusters: anything else would sit in the cache as a dirty block
+       that can never be written back. */
+    if(cl < 2 || cl >= fs->sb.num_clusters + 2) {
+        *err = EINVAL;
+        return NULL;
+    }
+
     /* Look through the cache from the most recently used to the least recently
        used entry. */
     for(i = fs->cache_size - 1; i >= 0; --i) {
@@ -280,24 +287,33 @@ int fat_cluster_mark_dirty(fat_fs_t *fs, uint32_t cluster) {
 }
 
 int fat_cluster_cache_wb(fat_fs_t *fs) {
-    int i, err;
+    int i, err, rv = 0;
     fat_cache_t **cache = fs->bcache;
 
     /* Don't even bother if we're mounted read-only. */
     if(!(fs->mnt_flags & FAT_MNT_FLAG_RW))
         return 0;
 
+    /* Write every dirty block: one that fails must not keep the others (directory
+       entries, file data) off the card while the FAT is written. */
     for(i = fs->cache_size - 1; i >= 0; --i) {
         if(cache[i]->flags & FAT_CACHE_FLAG_DIRTY) {
             if((err = fat_cluster_write_nc(fs, cache[i]->block,
-                                           cache[i]->data)))
-                return err;
+                                           cache[i]->data))) {
+                rv = err;
+
+                /* A block that can never be written (bad number) is dropped. */
+                if(err == -EINVAL)
+                    cache[i]->flags = 0;
+
+                continue;
+            }
 
             cache[i]->flags &= ~FAT_CACHE_FLAG_DIRTY;
         }
     }
 
-    return 0;
+    return rv;
 }
 
 static inline uint32_t ilog2(uint32_t i) {

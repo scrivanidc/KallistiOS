@@ -409,6 +409,13 @@ static void *fs_fat_open(vfs_handler_t *vfs, const char *fn, int mode) {
            chain after that point. Then, blank the first cluster and fix up
            the directory entry. */
         cl = fh[fd].dentry.cluster_low | (fh[fd].dentry.cluster_high << 16);
+
+        /* An empty file made elsewhere has no cluster (0): it is already empty.
+           Going on would clear "cluster 0", a block the cache can never write,
+           and every later sync stopped at it (the card was left inconsistent). */
+        if(cl < 2)
+            goto truncated;
+
         cl2 = fat_read_fat(mnt->fs, cl, &rv);
 
         if(cl2 == FAT_INVALID_CLUSTER) {
@@ -452,6 +459,8 @@ static void *fs_fat_open(vfs_handler_t *vfs, const char *fn, int mode) {
             return NULL;
         }
     }
+
+truncated:
 
     /* Fill in the rest of the handle */
 created:
